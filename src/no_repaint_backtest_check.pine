@@ -1,0 +1,452 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © HuntersAlgo
+//@version=6
+// No-Repaint Backtest Check
+// The strategy companion to the No-Repaint Honesty Kit. It runs one simple entry rule two ways on the
+// same bars, through the same exits (stop, target, trailing, break-even, partials), the same session,
+// force-close and daily-limit rules, and the same costs, then puts both results side by side: once
+// using information that was really available at each bar, and once using information that repaints.
+// The gap between the two columns is how much repainting flatters a backtest.
+//
+//   Higher timeframe  Entry: go long when the higher-timeframe candle turns green, short when it turns
+//                     red. Repainting: request.security() with lookahead and no offset tells each chart
+//                     bar the colour of the higher-timeframe candle before that candle has closed.
+//                     Honest: the colour of the previous, finished higher-timeframe candle.
+//   Pivots            Entry: buy pivot lows, sell pivot highs. Backdated: enters at the pivot's own high
+//                     or low, the way a chart that draws pivots back in time makes it look, then plays
+//                     out the bars since. Honest: enters at the next bar's open after the pivot is
+//                     confirmed, pivot-right bars later.
+//
+// Defaults are sized for NQ on a 5-minute chart (120-tick stop, 240-tick target); scale the ticks
+// for other markets. Exits and filters follow the HuntersAlgo layout: Exit Mode (Static, ATR or Trailing), break-even,
+// up to three partial take-profits with a runner, up to two sessions and two blackouts in New York
+// time, a day filter, force close, and max trades, profit target and loss limit per day.
+//
+// Strategy Tester trades the honest version by default. In higher-timeframe mode, switch "Strategy
+// Tester trades" to see the repainting version's report. Backdated pivot entries cannot be placed by
+// Strategy Tester, so that mode always trades the honest version there; the table shows both.
+// The comparison table books both versions with the same intrabar order Strategy Tester assumes (the
+// bar's nearer extreme first), so its honest column tracks Strategy Tester closely but not to the cent.
+// The entry rules are examples chosen to make repainting visible. Neither is a recommended way to trade.
+
+// margin 0 turns off Strategy Tester's cash-margin check. Pine v6 defaults to 100%, which asks for the
+// whole contract value in cash (one NQ is over $600,000) and silently rejects every futures order.
+strategy("No-Repaint Backtest Check", "NR Backtest", overlay = true, initial_capital = 50000,
+     default_qty_type = strategy.fixed, default_qty_value = 1, pyramiding = 0,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 2.5, slippage = 1,
+     margin_long = 0, margin_short = 0)
+
+TZ = "America/New_York"
+
+// ---------------------------------------------------------------- Inputs
+g0 = "0. What to compare"
+mode = input.string("Higher timeframe", "Kind of repainting", options = ["Higher timeframe", "Pivots"], group = g0)
+stVersion = input.string("Honest", "Strategy Tester trades", options = ["Honest", "Repainting"], group = g0, tooltip = "Pivots mode always trades the honest version in Strategy Tester, because an order cannot be filled in the past.")
+htfTf = input.timeframe("60", "Higher timeframe", group = g0)
+pivLeft  = input.int(5, "Pivot bars to the left", minval = 1, group = g0)
+pivRight = input.int(5, "Pivot bars to the right", minval = 1, group = g0)
+
+g1 = "1. Entry - Core"
+contracts = input.int(1, "Contract Size", minval = 1, group = g1)
+tradeDir = input.string("Both", "Trade Direction", options = ["Both", "Long Only", "Short Only"], group = g1)
+exitOnOpp = input.bool(true, "Reverse on opposite signal", group = g1, tooltip = "On: an opposite signal closes the trade and enters the other way. Outside the session it only closes.")
+
+g2a = "2a. Exit - Mode"
+exitMode = input.string("Static", "Exit Mode", options = ["Static", "ATR", "Trailing"], group = g2a)
+g2b = "2b. Exit - Static & ATR"
+staticSL = input.int(120, "Static SL (Ticks)", minval = 1, group = g2b)
+staticTP = input.int(240, "Static TP (Ticks)", minval = 0, group = g2b, tooltip = "0 = no take profit")
+atrLen = input.int(14, "ATR Period", minval = 1, group = g2b)
+atrSLm = input.float(1.5, "ATR SL Multiplier", minval = 0.1, step = 0.1, group = g2b)
+atrTPm = input.float(3.0, "ATR TP Multiplier", minval = 0.0, step = 0.1, group = g2b, tooltip = "0 = no take profit")
+g2c = "2c. Exit - Trail"
+trailStop = input.int(80, "Trail Stop (Ticks)", minval = 1, group = g2c, tooltip = "Exit Mode Trailing: the stop starts this far from entry and follows the best price at this distance.")
+trailOffset = input.int(20, "Trail Offset (Ticks)", minval = 0, group = g2c, tooltip = "Profit needed before the stop starts to follow price.")
+g2d = "2d. Exit - Break-Even"
+beOn = input.bool(false, "Break-Even", group = g2d)
+beTrig = input.int(20, "BE Trigger (Ticks)", minval = 1, group = g2d)
+beOff = input.int(2, "BE Offset (Ticks)", group = g2d)
+g2e = "2e. Exit - Partials"
+pOn = input.bool(false, "Partial TP", group = g2e, tooltip = "Contracts left after the partials run to the main exit.")
+p1q = input.int(1, "Partial 1 Contracts", minval = 0, inline = "p1", group = g2e)
+p1t = input.int(40, "TP (Ticks)", minval = 1, inline = "p1", group = g2e)
+p2q = input.int(0, "Partial 2 Contracts", minval = 0, inline = "p2", group = g2e)
+p2t = input.int(60, "TP (Ticks)", minval = 1, inline = "p2", group = g2e)
+p3q = input.int(0, "Partial 3 Contracts", minval = 0, inline = "p3", group = g2e)
+p3t = input.int(80, "TP (Ticks)", minval = 1, inline = "p3", group = g2e)
+
+g3a = "3a. Time - Sessions (New York)"
+timeOn = input.bool(true, "Time Filter", group = g3a)
+sess1 = input.session("0930-1500", "Session 1", group = g3a)
+s2On = input.bool(false, "Session 2", inline = "s2", group = g3a)
+sess2 = input.session("1330-1530", "", inline = "s2", group = g3a)
+g3b = "3b. Time - Days"
+dayOn = input.bool(false, "Day Filter", group = g3b)
+dMon = input.bool(true, "Mon", inline = "d", group = g3b)
+dTue = input.bool(true, "Tue", inline = "d", group = g3b)
+dWed = input.bool(true, "Wed", inline = "d", group = g3b)
+dThu = input.bool(true, "Thu", inline = "d", group = g3b)
+dFri = input.bool(true, "Fri", inline = "d", group = g3b)
+dSun = input.bool(true, "Sun", inline = "d", group = g3b)
+g3c = "3c. Time - Force Close & Blackout"
+fcOn = input.bool(true, "Force Close EOD", group = g3c)
+fcHour = input.int(15, "Force Close at", minval = 0, maxval = 23, inline = "fc", group = g3c)
+fcMin  = input.int(55, ":", minval = 0, maxval = 59, inline = "fc", group = g3c)
+bo1On = input.bool(false, "Blackout", inline = "b1", group = g3c)
+bo1 = input.session("1200-1300", "", inline = "b1", group = g3c)
+bo2On = input.bool(false, "Blackout 2", inline = "b2", group = g3c)
+bo2 = input.session("0828-0835", "", inline = "b2", group = g3c)
+
+g4 = "4. Risk (per version, per trading day)"
+mtOn = input.bool(true, "Max Trades/Day", inline = "mt", group = g4)
+mtN = input.int(5, "", minval = 1, inline = "mt", group = g4)
+dpOn = input.bool(false, "Daily Profit Target ($)", inline = "dp", group = g4)
+dpUsd = input.float(200, "", minval = 0, inline = "dp", group = g4)
+dlOn = input.bool(false, "Daily Loss Limit ($)", inline = "dl", group = g4)
+dlUsd = input.float(200, "", minval = 0, inline = "dl", group = g4)
+
+g5 = "5. Costs in the comparison table (keep equal to the Properties tab)"
+commission = input.float(2.5, "Commission per contract per side ($)", minval = 0, group = g5)
+slipTicks  = input.int(1, "Slippage per side (ticks)", minval = 0, group = g5)
+
+g6 = "6. Display"
+showLines = input.bool(true, "TP/SL Lines", group = g6)
+honestCol  = input.color(#FF6600, "Honest version", group = g6)
+repaintCol = input.color(#F0564A, "Repainting version", group = g6)
+tablePos = input.string("Top right", "Table position", options = ["Top right", "Bottom right", "Top left", "Bottom left"], group = g6)
+
+isHtf = mode == "Higher timeframe"
+tick = syminfo.mintick
+sideCost = commission + slipTicks * tick * syminfo.pointvalue
+allowLong  = tradeDir != "Short Only"
+allowShort = tradeDir != "Long Only"
+atrVal = ta.atr(atrLen)
+
+// ---------------------------------------------------------------- Time rules
+inSess(string s) => not na(time(timeframe.period, s, TZ))
+dow = dayofweek(time, TZ)
+dayOK = not dayOn or (dow == dayofweek.monday and dMon) or (dow == dayofweek.tuesday and dTue) or (dow == dayofweek.wednesday and dWed) or (dow == dayofweek.thursday and dThu) or (dow == dayofweek.friday and dFri) or (dow == dayofweek.sunday and dSun)
+sessOK = not timeOn or inSess(sess1) or (s2On and inSess(sess2))
+blackout = (bo1On and inSess(bo1)) or (bo2On and inSess(bo2))
+entryTimeOK = sessOK and dayOK and not blackout
+closeMin = hour(time_close, TZ) * 60 + minute(time_close, TZ)
+forceNow = fcOn and closeMin >= fcHour * 60 + fcMin
+newDay = ta.change(time("D")) != 0
+
+// Exit distances for a trade signalled on this bar, in ticks. 0 take-profit ticks means none.
+slTicks = exitMode == "ATR" ? math.max(1, math.round(atrVal * atrSLm / tick)) : exitMode == "Trailing" ? trailStop : staticSL
+tpTicks = exitMode == "ATR" ? math.round(atrVal * atrTPm / tick) : exitMode == "Trailing" ? 0 : staticTP
+
+// ---------------------------------------------------------------- Ledger
+// One ledger per version. Both book the same fills, exits, limits and costs.
+type Ledger
+    int pos = 0
+    int qty = 0
+    float entry = na
+    float sl = na
+    float tp = na
+    float best = na
+    bool beDone = false
+    float p1 = na
+    float p2 = na
+    float p3 = na
+    float tradePnl = 0.0
+    float net = 0.0
+    float peak = 0.0
+    float maxDD = 0.0
+    int trades = 0
+    int wins = 0
+    int pending = 0
+    bool pendExit = false
+    int pendSl = 0
+    int pendTp = 0
+    int tSl = 0
+    int tTp = 0
+    float dayStart = 0.0
+    float lastEq = 0.0
+    int dayTrades = 0
+    bool halted = false
+
+method equity(Ledger s, float px) =>
+    s.net + (s.pos != 0 ? (px - s.entry) * s.pos * syminfo.pointvalue * s.qty : 0.0)
+
+// Close n contracts at px.
+method book(Ledger s, float px, int n) =>
+    if s.pos != 0 and n > 0
+        q = math.min(n, s.qty)
+        g = (px - s.entry) * s.pos * syminfo.pointvalue * q - sideCost * q
+        s.net := s.net + g
+        s.tradePnl := s.tradePnl + g
+        s.qty := s.qty - q
+        if s.qty == 0
+            s.trades := s.trades + 1
+            if s.tradePnl > 0
+                s.wins := s.wins + 1
+            s.pos := 0
+            s.entry := na
+            s.sl := na
+            s.tp := na
+    s.pos
+
+method enter(Ledger s, int dir, float px, int slT, int tpT) =>
+    s.pos := dir
+    s.qty := contracts
+    s.entry := px
+    s.sl := px - dir * slT * tick
+    s.tp := tpT > 0 ? px + dir * tpT * tick : na
+    s.best := px
+    s.beDone := false
+    s.p1 := pOn and p1q > 0 ? px + dir * p1t * tick : na
+    s.p2 := pOn and p2q > 0 ? px + dir * p2t * tick : na
+    s.p3 := pOn and p3q > 0 ? px + dir * p3t * tick : na
+    s.tSl := slT
+    s.tTp := tpT
+    s.tradePnl := -sideCost * contracts
+    s.net := s.net - sideCost * contracts
+    s.dayTrades := s.dayTrades + 1
+
+// Price moves from a to b inside a bar: book targets and stops it crosses, then ratchet the stop.
+method walk(Ledger s, float a, float b) =>
+    if s.pos != 0
+        dir = s.pos
+        if (b - a) * dir > 0
+            if not na(s.p1) and (b - s.p1) * dir >= 0
+                s.book(s.p1, p1q)
+                s.p1 := na
+            if s.pos != 0 and not na(s.p2) and (b - s.p2) * dir >= 0
+                s.book(s.p2, p2q)
+                s.p2 := na
+            if s.pos != 0 and not na(s.p3) and (b - s.p3) * dir >= 0
+                s.book(s.p3, p3q)
+                s.p3 := na
+            if s.pos != 0 and not na(s.tp) and (b - s.tp) * dir >= 0
+                s.book(s.tp, s.qty)
+            if s.pos != 0
+                s.best := dir > 0 ? math.max(s.best, b) : math.min(s.best, b)
+                exc = (s.best - s.entry) * dir
+                if beOn and not s.beDone and exc >= beTrig * tick
+                    s.beDone := true
+                    be = s.entry + dir * beOff * tick
+                    s.sl := dir > 0 ? math.max(s.sl, be) : math.min(s.sl, be)
+                if exitMode == "Trailing" and exc >= trailOffset * tick
+                    tr = s.best - dir * trailStop * tick
+                    s.sl := dir > 0 ? math.max(s.sl, tr) : math.min(s.sl, tr)
+        else if (s.sl - b) * dir >= 0
+            s.book((s.sl - a) * dir >= 0 ? a : s.sl, s.qty)
+    s.pos
+
+// One whole bar, in the order Strategy Tester assumes: open, the nearer extreme, the other, close.
+method bar(Ledger s, float o, float h, float l, float c) =>
+    if s.pos != 0
+        if (s.sl - o) * s.pos >= 0
+            s.book(o, s.qty)
+        else if not na(s.tp) and (o - s.tp) * s.pos >= 0
+            s.book(o, s.qty)
+    if s.pos != 0
+        if math.abs(h - o) < math.abs(o - l)
+            s.walk(o, h)
+            s.walk(h, l)
+            s.walk(l, c)
+        else
+            s.walk(o, l)
+            s.walk(l, h)
+            s.walk(h, c)
+    s.pos
+
+method canEnter(Ledger s, int dir) =>
+    (dir > 0 ? allowLong : allowShort) and not s.halted and (not mtOn or s.dayTrades < mtN)
+
+var Ledger honest  = Ledger.new()
+var Ledger repaint = Ledger.new()
+
+// 1. New trading day: reset the daily counters.
+if newDay
+    honest.dayStart := honest.lastEq
+    honest.dayTrades := 0
+    honest.halted := false
+    repaint.dayStart := repaint.lastEq
+    repaint.dayTrades := 0
+    repaint.halted := false
+
+// 2. Orders decided at the last bar's close fill at this bar's open, as in Strategy Tester.
+for s in array.from(honest, repaint)
+    if s.pendExit and s.pos != 0
+        s.book(open, s.qty)
+    if s.pending != 0
+        if s.pos != 0 and s.pos != s.pending
+            s.book(open, s.qty)
+        if s.pos == 0
+            s.enter(s.pending, open, s.pendSl, s.pendTp)
+    s.pending := 0
+    s.pendExit := false
+
+// 3. Exits inside this bar.
+honest.bar(open, high, low, close)
+repaint.bar(open, high, low, close)
+
+// 4. Force close and daily limits, checked at the close.
+for s in array.from(honest, repaint)
+    if forceNow and s.pos != 0
+        s.book(close, s.qty)
+    dayPnl = s.equity(close) - s.dayStart
+    if (dlOn and dayPnl <= -dlUsd) or (dpOn and dayPnl >= dpUsd)
+        s.halted := true
+        if s.pos != 0
+            s.book(close, s.qty)
+
+// ---------------------------------------------------------------- Signals
+htfGreenRepaint = request.security(syminfo.tickerid, htfTf, close > open, lookahead = barmerge.lookahead_on)
+htfGreenHonest  = request.security(syminfo.tickerid, htfTf, close[1] > open[1], lookahead = barmerge.lookahead_on)
+htfValid = timeframe.in_seconds(htfTf) > timeframe.in_seconds()
+htfMinutes = timeframe.in_seconds(htfTf) / 60
+htfLabel = htfMinutes < 1440 ? str.tostring(htfMinutes, "#") + "-minute" : htfTf
+htfHonestSig  = htfGreenHonest != htfGreenHonest[1] ? (htfGreenHonest ? 1 : -1) : 0
+htfRepaintSig = htfGreenRepaint != htfGreenRepaint[1] ? (htfGreenRepaint ? 1 : -1) : 0
+
+ph = ta.pivothigh(high, pivLeft, pivRight)
+pl = ta.pivotlow(low, pivLeft, pivRight)
+pivSig = not na(pl) ? 1 : not na(ph) ? -1 : 0
+pivPrice = not na(pl) ? pl : ph
+entryTimeOKThen = entryTimeOK[pivRight]
+
+// A signal decided at this bar's close: queue the entry for the next open, or an exit if entries
+// are closed right now.
+method decide(Ledger s, int sig, bool timeOK) =>
+    ok = sig != 0 and timeOK and not forceNow and s.canEnter(sig)
+    opp = sig != 0 and s.pos != 0 and s.pos != sig and exitOnOpp
+    if ok and (s.pos == 0 or opp)
+        s.pending := sig
+        s.pendSl := slTicks
+        s.pendTp := tpTicks
+    if opp and not ok
+        s.pendExit := true
+    s.pos
+
+if isHtf and htfValid
+    honest.decide(htfHonestSig, entryTimeOK)
+    repaint.decide(htfRepaintSig, entryTimeOK)
+else if not isHtf
+    honest.decide(pivSig, entryTimeOK)
+    // Backdated: enter at the pivot's own price on the pivot bar, then play out the bars since.
+    if pivSig != 0 and (repaint.pos == 0 or (repaint.pos != pivSig and exitOnOpp))
+        if repaint.pos != 0
+            repaint.book(pivPrice, repaint.qty)
+        if entryTimeOKThen and repaint.canEnter(pivSig)
+            repaint.enter(pivSig, pivPrice, slTicks, tpTicks)
+            o = open[pivRight]
+            h = high[pivRight]
+            l = low[pivRight]
+            c = close[pivRight]
+            upFirst = math.abs(h - o) < math.abs(o - l)
+            // The rest of the pivot bar after its extreme, then each bar since.
+            if pivSig > 0
+                if upFirst
+                    repaint.walk(l, c)
+                else
+                    repaint.walk(l, h)
+                    repaint.walk(h, c)
+            else
+                if upFirst
+                    repaint.walk(h, l)
+                    repaint.walk(l, c)
+                else
+                    repaint.walk(h, c)
+            for k = pivRight - 1 to 0
+                repaint.bar(open[k], high[k], low[k], close[k])
+
+for s in array.from(honest, repaint)
+    eq = s.equity(close)
+    s.peak := math.max(s.peak, eq)
+    s.maxDD := math.max(s.maxDD, s.peak - eq)
+    s.lastEq := eq
+
+// ---------------------------------------------------------------- Strategy Tester orders
+// Native orders mirror the chosen ledger's decisions; the broker emulator runs the exits itself.
+useRepaint = isHtf and stVersion == "Repainting"
+drv = useRepaint ? repaint : honest
+
+if forceNow or drv.halted
+    strategy.close_all(comment = forceNow ? "Force close" : "Daily limit", immediately = true)
+if drv.pendExit
+    strategy.close_all(comment = "Opposite signal")
+
+// Partials are only (re)issued while the ledger still holds them, so a filled partial is not placed twice.
+exitFor(string id, int slT, int tpT, float beStop, bool d1, bool d2, bool d3) =>
+    trailOn = exitMode == "Trailing"
+    if d1
+        strategy.exit(id + " P1", id, qty = p1q, profit = p1t, loss = slT, stop = beStop)
+    if d2
+        strategy.exit(id + " P2", id, qty = p2q, profit = p2t, loss = slT, stop = beStop)
+    if d3
+        strategy.exit(id + " P3", id, qty = p3q, profit = p3t, loss = slT, stop = beStop)
+    strategy.exit(id + " X", id, profit = tpT > 0 ? tpT : na, loss = slT, stop = beStop, trail_points = trailOn ? trailOffset : na, trail_offset = trailOn ? trailStop : na)
+
+if drv.pending != 0
+    newId = drv.pending > 0 ? "Long" : "Short"
+    strategy.entry(newId, drv.pending > 0 ? strategy.long : strategy.short, qty = contracts)
+    exitFor(newId, drv.pendSl, drv.pendTp, na, pOn and p1q > 0, pOn and p2q > 0, pOn and p3q > 0)
+else if strategy.position_size != 0 and drv.pos != 0
+    curId = strategy.position_size > 0 ? "Long" : "Short"
+    exitFor(curId, drv.tSl, drv.tTp, drv.beDone ? drv.sl : na, not na(drv.p1), not na(drv.p2), not na(drv.p3))
+
+// ---------------------------------------------------------------- Display
+plot(showLines and drv.pos != 0 ? drv.sl : na, "Stop", color.new(#a1a1aa, 0), 1, plot.style_linebr)
+plot(showLines and drv.pos != 0 ? drv.tp : na, "Target", color.new(honestCol, 0), 1, plot.style_linebr)
+plotshape(isHtf and htfValid and htfHonestSig != 0, "HTF flip (honest)", shape.diamond, location.bottom, honestCol, size = size.tiny)
+plotshape(isHtf and htfValid and htfRepaintSig != 0, "HTF flip (repaints)", shape.circle, location.top, color.new(repaintCol, 20), size = size.tiny)
+plotshape(not isHtf and not na(pl), "Pivot low (backdated entry)",  shape.xcross, location.belowbar, repaintCol, offset = -pivRight, size = size.tiny)
+plotshape(not isHtf and not na(ph), "Pivot high (backdated entry)", shape.xcross, location.abovebar, repaintCol, offset = -pivRight, size = size.tiny)
+plotshape(not isHtf and not na(pl), "Pivot low (confirmed)",  shape.triangleup,   location.belowbar, honestCol, size = size.small)
+plotshape(not isHtf and not na(ph), "Pivot high (confirmed)", shape.triangledown, location.abovebar, honestCol, size = size.small)
+
+pos = switch tablePos
+    "Bottom right" => position.bottom_right
+    "Top left"     => position.top_left
+    "Bottom left"  => position.bottom_left
+    => position.top_right
+
+var table info = table.new(pos, 3, 9, bgcolor = color.new(#141416, 8), frame_color = color.new(#3a3a40, 0), frame_width = 1, border_color = color.new(#26262a, 0), border_width = 1)
+
+cell(int col, int row, string txt, color fg) =>
+    table.cell(info, col, row, txt, text_color = fg, text_size = size.small, text_halign = text.align_left)
+
+money(float v) =>
+    (v < 0 ? "-$" : "$") + str.tostring(math.abs(v), "#,##0")
+
+winRate(Ledger s) =>
+    s.trades > 0 ? str.tostring(100.0 * s.wins / s.trades, "#.0") + "%" : "-"
+
+exitText() =>
+    base = exitMode == "Static" ? "SL " + str.tostring(staticSL) + "t, TP " + (staticTP > 0 ? str.tostring(staticTP) + "t" : "none") : exitMode == "ATR" ? "ATR " + str.tostring(atrSLm) + "x / " + str.tostring(atrTPm) + "x" : "Trail " + str.tostring(trailStop) + "t after " + str.tostring(trailOffset) + "t"
+    base + (beOn ? ", BE" : "") + (pOn ? ", partials" : "")
+
+if barstate.islast
+    textCol  = color.new(#ededef, 0)
+    mutedCol = color.new(#a1a1aa, 0)
+    cell(0, 0, "No-Repaint Backtest Check", textCol)
+    cell(1, 0, isHtf ? "Repainting" : "Backdated", repaintCol)
+    cell(2, 0, "Honest", honestCol)
+    cell(0, 1, "Net, after costs", mutedCol)
+    cell(1, 1, money(repaint.net), repaintCol)
+    cell(2, 1, money(honest.net), honestCol)
+    cell(0, 2, "Trades", mutedCol)
+    cell(1, 2, str.tostring(repaint.trades), textCol)
+    cell(2, 2, str.tostring(honest.trades), textCol)
+    cell(0, 3, "Win rate", mutedCol)
+    cell(1, 3, winRate(repaint), textCol)
+    cell(2, 3, winRate(honest), textCol)
+    cell(0, 4, "Max drawdown", mutedCol)
+    cell(1, 4, money(repaint.maxDD), textCol)
+    cell(2, 4, money(honest.maxDD), textCol)
+    cell(0, 5, "Live, achievable?", mutedCol)
+    cell(1, 5, "no", repaintCol)
+    cell(2, 5, "yes", honestCol)
+    cell(0, 6, "Strategy Tester trades", mutedCol)
+    cell(1, 6, useRepaint ? "this column" : "", repaintCol)
+    cell(2, 6, useRepaint ? "" : "this column", honestCol)
+    cell(0, 7, "Exits", mutedCol)
+    cell(1, 7, exitText(), textCol)
+    cell(2, 7, str.tostring(contracts) + " contract" + (contracts == 1 ? "" : "s"), textCol)
+    cell(0, 8, isHtf ? (htfValid ? htfLabel + " candles" : "Pick a timeframe above the chart's") : "Pivots " + str.tostring(pivLeft) + "/" + str.tostring(pivRight), mutedCol)
+    cell(1, 8, "by HuntersAlgo", mutedCol)
+    cell(2, 8, "MPL 2.0", mutedCol)

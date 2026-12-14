@@ -1,0 +1,173 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © HuntersAlgo
+//@version=6
+// No-Repaint Honesty Kit
+// Shows the same signal two ways on your own chart: the version that repaints, and the honest version
+// that only ever shows what was knowable at the time. Pick one of three common kinds of repainting:
+//
+//   Forming bar       The signal is checked on every tick of the bar that is still forming, so it can
+//                     appear and then vanish before the bar closes. The honest version waits for the
+//                     close. On a live chart the kit records every signal that showed up while a bar was
+//                     forming and was gone by the close, and marks it as a "ghost".
+//   Higher timeframe  request.security() with lookahead and no offset hands each historical bar the
+//                     higher-timeframe close before that close happened. The honest version reads the
+//                     previous, finished higher-timeframe bar instead.
+//   Pivots            A pivot is only known some bars after it forms. The backdated version draws it back
+//                     on the pivot bar as if it was known then; the honest version marks the bar where it
+//                     was actually confirmed.
+//
+// On historical bars the forming-bar pair always matches, because history only holds finished bars.
+// That is the point: a repainting script looks perfect on history. The difference only shows live,
+// which is why the ghost count only grows on a realtime chart.
+//
+// The table shows whether the current bar is FORMING (can still change) or LOCKED (closed, final).
+
+indicator("No-Repaint Honesty Kit", "NR Kit", overlay = true, max_labels_count = 500)
+
+// ---------------------------------------------------------------- Inputs
+gMode = "What to compare"
+mode = input.string("Forming bar", "Kind of repainting", options = ["Forming bar", "Higher timeframe", "Pivots"], group = gMode)
+showRepaint = input.bool(true, "Show the repainting version", group = gMode)
+showHonest  = input.bool(true, "Show the honest version", group = gMode)
+
+gSig = "Signal (forming bar mode)"
+srcType = input.string("EMA cross", "Signal", options = ["EMA cross", "External source crosses zero"], group = gSig, tooltip = "EMA cross: fast EMA crossing the slow EMA. External source: pick another indicator's plot; a cross above zero is long, below zero is short.")
+fastLen = input.int(9, "Fast EMA", minval = 1, group = gSig)
+slowLen = input.int(21, "Slow EMA", minval = 2, group = gSig)
+extSrc  = input.source(close, "External source", group = gSig)
+showEmas = input.bool(true, "Plot the EMAs", group = gSig)
+
+gHtf = "Higher timeframe mode"
+htfTf = input.timeframe("60", "Higher timeframe", group = gHtf)
+
+gPiv = "Pivots mode"
+pivLeft  = input.int(5, "Bars to the left", minval = 1, group = gPiv)
+pivRight = input.int(5, "Bars to the right", minval = 1, group = gPiv)
+
+gLook = "Look"
+honestCol  = input.color(#FF6600, "Honest version", group = gLook)
+repaintCol = input.color(#F0564A, "Repainting version", group = gLook)
+tablePos = input.string("Top right", "Table position", options = ["Top right", "Bottom right", "Top left", "Bottom left"], group = gLook)
+
+isForming = mode == "Forming bar"
+isHtf     = mode == "Higher timeframe"
+isPiv     = mode == "Pivots"
+
+// ---------------------------------------------------------------- Forming bar
+fastE = ta.ema(close, fastLen)
+slowE = ta.ema(close, slowLen)
+// Every cross is computed on every bar, whichever signal is selected, so the series stay consistent.
+emaLong  = ta.crossover(fastE, slowE)
+emaShort = ta.crossunder(fastE, slowE)
+extLong  = ta.crossover(extSrc, 0.0)
+extShort = ta.crossunder(extSrc, 0.0)
+useExt = srcType == "External source crosses zero"
+longRaw  = useExt ? extLong : emaLong
+shortRaw = useExt ? extShort : emaShort
+
+plot(isForming and showEmas and not useExt ? fastE : na, "Fast EMA", color.new(color.gray, 30))
+plot(isForming and showEmas and not useExt ? slowE : na, "Slow EMA", color.new(color.gray, 60))
+
+// Repainting version: drawn whenever the condition is true right now, including mid-bar.
+plotshape(isForming and showRepaint and longRaw,  "Repainting long",  shape.circle, location.belowbar, color.new(repaintCol, 20), size = size.tiny, text = "R", textcolor = repaintCol)
+plotshape(isForming and showRepaint and shortRaw, "Repainting short", shape.circle, location.abovebar, color.new(repaintCol, 20), size = size.tiny, text = "R", textcolor = repaintCol)
+// Honest version: drawn only once the bar has closed.
+plotshape(isForming and showHonest and longRaw and barstate.isconfirmed,  "Confirmed long",  shape.triangleup,   location.belowbar, honestCol, size = size.small)
+plotshape(isForming and showHonest and shortRaw and barstate.isconfirmed, "Confirmed short", shape.triangledown, location.abovebar, honestCol, size = size.small)
+
+// Ghost tracking. varip keeps its value across the ticks of a forming bar, which normal variables
+// do not, so the kit can remember a signal that appeared mid-bar after the condition turns false.
+varip bool seenLong  = false
+varip bool seenShort = false
+varip int liveSignals  = 0
+varip int ghostSignals = 0
+
+if barstate.isrealtime and barstate.isnew
+    seenLong  := false
+    seenShort := false
+
+if barstate.isrealtime
+    if longRaw
+        seenLong := true
+    if shortRaw
+        seenShort := true
+
+if isForming and barstate.isrealtime and barstate.isconfirmed
+    if seenLong
+        liveSignals += 1
+        if not longRaw
+            ghostSignals += 1
+            label.new(bar_index, low, "ghost", yloc = yloc.belowbar, color = color.new(repaintCol, 85), style = label.style_label_up, textcolor = repaintCol, size = size.small, tooltip = "A long signal showed on this bar while it was forming and was gone by the close.")
+    if seenShort
+        liveSignals += 1
+        if not shortRaw
+            ghostSignals += 1
+            label.new(bar_index, high, "ghost", yloc = yloc.abovebar, color = color.new(repaintCol, 85), style = label.style_label_down, textcolor = repaintCol, size = size.small, tooltip = "A short signal showed on this bar while it was forming and was gone by the close.")
+
+// ---------------------------------------------------------------- Higher timeframe
+// Repaints: lookahead with no offset gives historical bars the higher-timeframe close early.
+htfNaive  = request.security(syminfo.tickerid, htfTf, close, lookahead = barmerge.lookahead_on)
+// Honest: the previous, finished higher-timeframe bar, which was known at the time.
+htfHonest = request.security(syminfo.tickerid, htfTf, close[1], lookahead = barmerge.lookahead_on)
+htfValid = timeframe.in_seconds(htfTf) > timeframe.in_seconds()
+htfMinutes = timeframe.in_seconds(htfTf) / 60
+htfLabel = htfMinutes < 1440 ? str.tostring(htfMinutes, "#") + "-minute" : htfTf
+
+plot(isHtf and htfValid and showRepaint ? htfNaive : na,  "HTF close (repaints)",  repaintCol, 1, plot.style_stepline)
+plot(isHtf and htfValid and showHonest  ? htfHonest : na, "HTF close (honest)",    honestCol, 2, plot.style_stepline)
+
+htfNaiveUp    = ta.crossover(close, htfNaive)
+htfNaiveDown  = ta.crossunder(close, htfNaive)
+htfHonestUp   = ta.crossover(close, htfHonest)
+htfHonestDown = ta.crossunder(close, htfHonest)
+plotshape(isHtf and htfValid and showRepaint and htfNaiveUp,   "HTF cross up (repaints)",   shape.circle, location.belowbar, color.new(repaintCol, 20), size = size.tiny, text = "R", textcolor = repaintCol)
+plotshape(isHtf and htfValid and showRepaint and htfNaiveDown, "HTF cross down (repaints)", shape.circle, location.abovebar, color.new(repaintCol, 20), size = size.tiny, text = "R", textcolor = repaintCol)
+plotshape(isHtf and htfValid and showHonest and htfHonestUp and barstate.isconfirmed,   "HTF cross up (honest)",   shape.triangleup,   location.belowbar, honestCol, size = size.small)
+plotshape(isHtf and htfValid and showHonest and htfHonestDown and barstate.isconfirmed, "HTF cross down (honest)", shape.triangledown, location.abovebar, honestCol, size = size.small)
+
+// ---------------------------------------------------------------- Pivots
+ph = ta.pivothigh(high, pivLeft, pivRight)
+pl = ta.pivotlow(low, pivLeft, pivRight)
+// Backdated: shifted back onto the pivot bar, as if it had been known there.
+plotshape(isPiv and showRepaint and not na(ph), "Pivot high (backdated)", shape.xcross, location.abovebar, repaintCol, offset = -pivRight, size = size.tiny)
+plotshape(isPiv and showRepaint and not na(pl), "Pivot low (backdated)",  shape.xcross, location.belowbar, repaintCol, offset = -pivRight, size = size.tiny)
+// Honest: on the bar where the pivot was confirmed.
+plotshape(isPiv and showHonest and not na(ph), "Pivot high (confirmed)", shape.triangledown, location.abovebar, honestCol, size = size.small)
+plotshape(isPiv and showHonest and not na(pl), "Pivot low (confirmed)",  shape.triangleup,   location.belowbar, honestCol, size = size.small)
+
+// ---------------------------------------------------------------- Alerts
+// Fire on the honest version only. Set the alert to "Once per bar close".
+alertcondition(isForming and longRaw and barstate.isconfirmed,  "Confirmed long",  "Confirmed long on {{ticker}} {{interval}}")
+alertcondition(isForming and shortRaw and barstate.isconfirmed, "Confirmed short", "Confirmed short on {{ticker}} {{interval}}")
+
+// ---------------------------------------------------------------- Table
+pos = switch tablePos
+    "Bottom right" => position.bottom_right
+    "Top left"     => position.top_left
+    "Bottom left"  => position.bottom_left
+    => position.top_right
+
+var table info = table.new(pos, 2, 6, bgcolor = color.new(#141416, 8), frame_color = color.new(#3a3a40, 0), frame_width = 1, border_color = color.new(#26262a, 0), border_width = 1)
+
+cell(int col, int row, string txt, color fg, color bg = na) =>
+    table.cell(info, col, row, txt, text_color = fg, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+
+if barstate.islast
+    textCol = color.new(#ededef, 0)
+    mutedCol = color.new(#a1a1aa, 0)
+    locked = barstate.isconfirmed
+    honestWhen = isForming ? "at the bar close" : isHtf ? (htfValid ? "after each " + htfLabel + " bar has closed" : "pick a timeframe above the chart's") : "when the pivot is confirmed, " + str.tostring(pivRight) + " bars later"
+    repaintWhen = isForming ? "appears and can vanish while the bar forms" : isHtf ? "reads each " + htfLabel + " close early on history" : "is drawn " + str.tostring(pivRight) + " bars back in time"
+    ghostText = isForming ? (barstate.isrealtime or liveSignals > 0 ? str.format("{0} of {1} live signals", ghostSignals, liveSignals) : "counts on a live chart only") : "forming bar mode only"
+    cell(0, 0, "No-Repaint Honesty Kit", textCol)
+    cell(1, 0, mode, honestCol)
+    cell(0, 1, "This bar", mutedCol)
+    cell(1, 1, locked ? "LOCKED (closed, final)" : "FORMING (can still change)", locked ? textCol : color.new(#f5b041, 0), locked ? color(na) : color.new(#f5b041, 85))
+    cell(0, 2, "Honest version", mutedCol)
+    cell(1, 2, "fires " + honestWhen, honestCol)
+    cell(0, 3, "Repainting version", mutedCol)
+    cell(1, 3, repaintWhen, repaintCol)
+    cell(0, 4, "Ghost signals", mutedCol)
+    cell(1, 4, ghostText, textCol)
+    cell(0, 5, "by HuntersAlgo", mutedCol)
+    cell(1, 5, "open source, MPL 2.0", mutedCol)
